@@ -327,7 +327,19 @@ impl Project {
     /// Whether writing to `path` would write the project file (same file through `..`, a symlink or a hard
     /// link). A path that does not exist is not the project.
     pub fn is_project_file(&self, path: &Path) -> bool {
-        same_file::is_same_file(path, &self.path).unwrap_or(false)
+        // Unix: metadata only, so a named pipe as the output is not opened (that would block).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            match (std::fs::metadata(path), std::fs::metadata(&self.path)) {
+                (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+                _ => false,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            same_file::is_same_file(path, &self.path).unwrap_or(false)
+        }
     }
 
     fn migrate(&mut self) -> Result<()> {
