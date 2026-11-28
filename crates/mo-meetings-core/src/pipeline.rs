@@ -53,6 +53,8 @@ pub struct Config {
     pub chunk_rules: ChunkRules,
     /// Name of the settings profile the options came from (for metadata).
     pub profile: Option<String>,
+    /// That profile as resolved (set by [`crate::profile::Resolved::apply`]); project files keep it with the run.
+    pub profile_snapshot: Option<crate::profile::Resolved>,
 }
 
 impl Default for Config {
@@ -65,6 +67,7 @@ impl Default for Config {
             cue_rules: CueRules::default(),
             chunk_rules: ChunkRules::default(),
             profile: None,
+            profile_snapshot: None,
         }
     }
 }

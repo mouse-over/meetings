@@ -99,6 +99,11 @@ path (`mo-meetings transcribe new/place.mp4 --project meeting.mom`) and the proj
 (size and a hash of its start). A project that moved together with its recording finds it on its own. With an
 existing project the recording can be left out: `mo-meetings transcribe --project meeting.mom`.
 
+A run started with `--profile` keeps a copy of the profile as it was resolved (values and a hash), so the project
+still records what the profile set after its files change or go away. When the profile was edited since the last
+run that used it, the CLI prints a note (MCP: a `warnings` entry); the edited profile applies to the new run only,
+and earlier runs keep their copy.
+
 Models live in `~/Library/Caches/mo-meetings/models` (macOS) `~/.cache/mo-meetings/models` (Linux) or
 `%LOCALAPPDATA%\mo-meetings\models` (Windows); override
 with `MO_MEETINGS_MODELS_DIR`. None of them is gated, no Hugging Face token is needed. Licenses: whisper MIT,

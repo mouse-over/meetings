@@ -195,8 +195,14 @@ fn transcribe(args: TranscribeArgs) -> anyhow::Result<()> {
         (None, None) => return Err(invalid("no recording given")),
     };
     let output = args.output.clone().unwrap_or_else(|| input.with_extension("vtt"));
-    if std::path::absolute(&output)? == std::path::absolute(&input)? {
+    let out_abs = std::path::absolute(&output)?;
+    if out_abs == std::path::absolute(&input)? {
         return Err(invalid("output would overwrite the input"));
+    }
+    if let Some(p) = &project
+        && (out_abs == p.path() || (args.json && out_abs.with_extension("json") == p.path()))
+    {
+        return Err(invalid("output would overwrite the project"));
     }
     let mut cfg = Config { threads: args.threads as usize, ..Default::default() };
     match &args.profile {
@@ -209,6 +215,11 @@ fn transcribe(args: TranscribeArgs) -> anyhow::Result<()> {
                 "profile {name} ({})",
                 resolved.sources.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(" → ")
             );
+            if let Some(run) = project.as_ref().map(|p| p.profile_changed(&resolved)).transpose()?.flatten() {
+                eprintln!(
+                    "note: profile {name} changed since run {run}; this run uses it as it is now, run {run} keeps its own copy"
+                );
+            }
         }
         None => suggest_profile(&input),
     }

@@ -160,7 +160,8 @@ impl MeetingsServer {
         if let Some(name) = p.profile.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
             let profiles = Profiles::load().map_err(message)?;
             warnings.extend(profiles.warnings.iter().cloned());
-            profiles.resolve(name).and_then(|r| r.apply(&mut cfg)).map_err(message)?;
+            let resolved = profiles.resolve(name).map_err(message)?;
+            resolved.apply(&mut cfg).map_err(message)?;
         }
         if let Some(l) = p.language.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
             cfg.asr.language = asr::parse_language(l).map_err(message)?;
@@ -196,6 +197,15 @@ impl MeetingsServer {
                 Some(path) => Some(Project::open_or_create(path, input.as_deref()).map_err(project_message)?.0),
                 None => None,
             };
+            let profile_note = match (&project, &cfg.profile_snapshot) {
+                (Some(p), Some(r)) => p.profile_changed(r).map_err(project_message)?.map(|run| {
+                    format!(
+                        "profile {} changed since run {run}; this run uses it as it is now, run {run} keeps its own copy",
+                        r.name
+                    )
+                }),
+                _ => None,
+            };
             let input = match (&project, input) {
                 (Some(p), _) => p.recording().map_err(project_message)?,
                 (None, Some(input)) => input,
@@ -208,6 +218,11 @@ impl MeetingsServer {
             if output == input || json_path == input {
                 return Err(message(Error::InvalidInput("output would overwrite the input".into())));
             }
+            if let Some(p) = &project
+                && (output == p.path() || json_path == p.path())
+            {
+                return Err(message(Error::InvalidInput("output would overwrite the project".into())));
+            }
             let (tr, saved) = match &mut project {
                 Some(p) => {
                     let out = p.transcribe(&cfg, &mut on_progress, &cancel).map_err(project_message)?;
@@ -216,6 +231,7 @@ impl MeetingsServer {
                 }
                 None => (pipeline::run_cancellable(&input, &cfg, &mut on_progress, &cancel).map_err(message)?, None),
             };
+            warnings.extend(profile_note);
             let write = |path: &Path, text: String| std::fs::write(path, text).map_err(|e| message(Error::Io(e)));
             write(&output, vtt::render(&tr.cues))?;
             let meta = serde_json::to_string_pretty(&tr.meta).map_err(|e| e.to_string())?;

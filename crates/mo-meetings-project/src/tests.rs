@@ -108,7 +108,7 @@ fn creates_and_reopens_a_project_and_rejects_other_files() {
     assert!(matches!(Project::open(&other), Err(Error::NotAProject(_))));
     Connection::open(&path).unwrap().pragma_update(None, "user_version", 99).unwrap();
     let e = Project::open(&path).err().unwrap();
-    assert!(matches!(e, Error::NewerSchema { found: 99, supported: 1, .. }), "{e}");
+    assert!(matches!(e, Error::NewerSchema { found: 99, supported: 2, .. }), "{e}");
     assert!(matches!(Project::open(&d.join("missing.mom")), Err(Error::Core(_))));
 }
 
@@ -237,4 +237,75 @@ fn a_run_interrupted_before_the_diarization_starts_over() {
     let out = run(&mut p, &cfg, None, &mut diar, &mut asr).unwrap();
     assert_eq!((diar.calls, asr.calls, out.resumed_diarization), (1, 4, false));
     assert_eq!(p.runs().unwrap().len(), 1);
+}
+
+#[test]
+fn keeps_a_snapshot_of_the_profile_and_notices_when_it_changed() {
+    let d = tmp("profile");
+    let rec = d.join("meeting.wav");
+    write_recording(&rec, 3);
+    let mut p = Project::create(&d.join("m.mom"), &rec).unwrap();
+    let team = Resolved {
+        name: "team".into(),
+        sources: vec![d.join("profiles/team.toml")],
+        language: Some("en".into()),
+        prompt: Some("Weekly sync. Kubernetes".into()),
+        glossary: vec!["Kubernetes".into()],
+        ..Default::default()
+    };
+    assert_eq!(p.profile_changed(&team).unwrap(), None, "no run used it yet");
+
+    let mut cfg = Config::default();
+    team.apply(&mut cfg).unwrap();
+    let first = run(&mut p, &cfg, None, &mut FakeDiarizer::default(), &mut FakeAsr::default()).unwrap();
+    assert_eq!(p.profile_snapshot(first.run_id).unwrap().as_ref(), Some(&team));
+    assert_eq!(p.runs().unwrap()[0].profile_hash, Some(team.hash()));
+    assert_eq!(p.profile_changed(&team).unwrap(), None);
+
+    // The profile files moved: same values, same hash.
+    let moved = Resolved { sources: vec![d.join("elsewhere/team.toml")], ..team.clone() };
+    assert_eq!(p.profile_changed(&moved).unwrap(), None);
+
+    // Edited glossary: reported against the run that used the old version, which keeps its snapshot.
+    let edited = Resolved {
+        prompt: Some("Weekly sync. Kubernetes, backlog".into()),
+        glossary: vec!["Kubernetes".into(), "backlog".into()],
+        ..team.clone()
+    };
+    assert_eq!(p.profile_changed(&edited).unwrap(), Some(first.run_id));
+    let mut cfg = Config::default();
+    edited.apply(&mut cfg).unwrap();
+    let second = run(&mut p, &cfg, None, &mut FakeDiarizer::default(), &mut FakeAsr::default()).unwrap();
+    assert_ne!(second.run_id, first.run_id);
+    assert_eq!(p.profile_snapshot(first.run_id).unwrap(), Some(team));
+    assert_eq!(p.profile_snapshot(second.run_id).unwrap(), Some(edited.clone()));
+    assert_eq!(p.profile_changed(&edited).unwrap(), None);
+
+    // A run without a profile has no snapshot.
+    let plain = run(&mut p, &Config::default(), None, &mut FakeDiarizer::default(), &mut FakeAsr::default()).unwrap();
+    assert_eq!(p.profile_snapshot(plain.run_id).unwrap(), None);
+}
+
+#[test]
+fn opens_a_schema_1_project_and_adds_the_profile_columns() {
+    let d = tmp("schema1");
+    let path = d.join("old.mom");
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch(MIGRATIONS[0]).unwrap();
+    c.pragma_update(None, "user_version", 1).unwrap();
+    c.pragma_update(None, "application_id", APPLICATION_ID).unwrap();
+    c.execute(
+        "INSERT INTO run (kind, status, config_json, profile, model, tool, started_at)
+         VALUES ('full', 'done', '{}', 'team', 'm', 't', 0)",
+        [],
+    )
+    .unwrap();
+    drop(c);
+    let p = Project::open(&path).unwrap();
+    assert_eq!(q(&p, "PRAGMA user_version"), 2);
+    let runs = p.runs().unwrap();
+    assert_eq!((runs[0].profile.as_deref(), runs[0].profile_hash.as_deref()), (Some("team"), None));
+    assert_eq!(p.profile_snapshot(runs[0].id).unwrap(), None);
+    // The run predates snapshots: any version of the profile counts as changed since then.
+    assert_eq!(p.profile_changed(&Resolved { name: "team".into(), ..Default::default() }).unwrap(), Some(runs[0].id));
 }

@@ -8,6 +8,9 @@
 //!   speaker embeddings, the chunks, the words of each chunk as soon as the chunk is done, the exclusive turns
 //!   and the cues. A run that did not finish (`running`, `cancelled`, `failed`) with the same settings is
 //!   resumed by [`Project::transcribe`] from the next chunk.
+//! - A run started with a settings profile keeps a snapshot of it (the resolved values and their hash), so the
+//!   project still says what the profile set after the profile files change or go away.
+//!   [`Project::profile_changed`] tells whether a profile differs from the one an earlier run used.
 //! - Schema version in `PRAGMA user_version`, migrations in [`MIGRATIONS`]; `PRAGMA application_id` marks the
 //!   file as a project.
 
@@ -15,6 +18,7 @@ use mo_meetings_core::assembly;
 use mo_meetings_core::diarize::Diarization;
 use mo_meetings_core::diarize::merge::MergeReport;
 use mo_meetings_core::pipeline::{self, ChunkResult, Config, Progress, Resume, RunStore, Transcript};
+use mo_meetings_core::profile::Resolved;
 use mo_meetings_core::{Chunk, Turn, Word};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
@@ -30,7 +34,8 @@ pub const APPLICATION_ID: i32 = 0x6d6f_6d31;
 const HASH_BYTES: u64 = 4 << 20;
 
 /// Schema migrations; migration `i` brings `user_version` from `i` to `i + 1`.
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE project (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     created_at INTEGER NOT NULL,
@@ -107,7 +112,13 @@ CREATE TABLE selection (
     chunk_idx INTEGER PRIMARY KEY,
     run_id INTEGER NOT NULL REFERENCES run(id) ON DELETE CASCADE
 );
-"#];
+"#,
+    r#"
+-- The settings profile as resolved when the run started (profile::Resolved as JSON) and its hash.
+ALTER TABLE run ADD COLUMN profile_json TEXT;
+ALTER TABLE run ADD COLUMN profile_hash TEXT;
+"#,
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -207,6 +218,8 @@ pub struct RunInfo {
     pub model: String,
     pub language: Option<String>,
     pub profile: Option<String>,
+    /// [`Resolved::hash`] of the profile snapshot.
+    pub profile_hash: Option<String>,
     pub chunks: usize,
     pub chunks_done: usize,
     pub cues: usize,
@@ -385,7 +398,7 @@ impl Project {
         let mut st = self
             .conn
             .prepare(
-                "SELECT id, kind, status, model, language, profile,
+                "SELECT id, kind, status, model, language, profile, profile_hash,
                     (SELECT count(*) FROM chunk c WHERE c.run_id = run.id),
                     (SELECT count(*) FROM chunk c WHERE c.run_id = run.id AND c.status = 'done'),
                     (SELECT count(*) FROM cue q WHERE q.run_id = run.id)
@@ -401,14 +414,41 @@ impl Project {
                     model: r.get(3)?,
                     language: r.get(4)?,
                     profile: r.get(5)?,
-                    chunks: r.get::<_, i64>(6)? as usize,
-                    chunks_done: r.get::<_, i64>(7)? as usize,
-                    cues: r.get::<_, i64>(8)? as usize,
+                    profile_hash: r.get(6)?,
+                    chunks: r.get::<_, i64>(7)? as usize,
+                    chunks_done: r.get::<_, i64>(8)? as usize,
+                    cues: r.get::<_, i64>(9)? as usize,
                 })
             })
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
             .map_err(|e| self.sql(e))?;
         Ok(rows)
+    }
+
+    /// The profile snapshot stored with run `run_id` (`None` when the run used no profile).
+    pub fn profile_snapshot(&self, run_id: i64) -> Result<Option<Resolved>> {
+        let json: Option<String> = self
+            .conn
+            .query_row("SELECT profile_json FROM run WHERE id = ?1", [run_id], |r| r.get(0))
+            .optional()
+            .map_err(|e| self.sql(e))?
+            .flatten();
+        Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
+    }
+
+    /// The latest run that used a profile named like `profile` when that run's snapshot differs from it: an
+    /// edit of the profile since then. A new run with the edited profile is a new pass; earlier runs keep theirs.
+    pub fn profile_changed(&self, profile: &Resolved) -> Result<Option<i64>> {
+        let last: Option<(i64, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT id, profile_hash FROM run WHERE profile = ?1 ORDER BY id DESC LIMIT 1",
+                [&profile.name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| self.sql(e))?;
+        Ok(last.filter(|(_, hash)| hash.as_deref() != Some(profile.hash().as_str())).map(|(id, _)| id))
     }
 
     /// Transcribes the project's recording with `cfg` and stores the run. An unfinished full run with the same
@@ -432,6 +472,9 @@ impl Project {
     ) -> Result<Outcome> {
         let recording = self.recording()?;
         let settings = cfg.settings_json().to_string();
+        let snapshot = cfg.profile_snapshot.as_ref();
+        let profile_json = snapshot.map(|r| serde_json::to_string(r).unwrap_or_default());
+        let profile_hash = snapshot.map(Resolved::hash);
         let unfinished: Option<i64> = self
             .conn
             .query_row(
@@ -446,8 +489,9 @@ impl Project {
             Some(id) => {
                 self.conn
                     .execute(
-                        "UPDATE run SET status = 'running', error = NULL, profile = ?2, tool = ?3 WHERE id = ?1",
-                        params![id, cfg.profile, tool()],
+                        "UPDATE run SET status = 'running', error = NULL, profile = ?2, profile_json = ?3,
+                            profile_hash = ?4, tool = ?5 WHERE id = ?1",
+                        params![id, cfg.profile, profile_json, profile_hash, tool()],
                     )
                     .map_err(|e| self.sql(e))?;
                 (id, self.load_resume(id)?)
@@ -455,9 +499,20 @@ impl Project {
             None => {
                 self.conn
                     .execute(
-                        "INSERT INTO run (kind, status, config_json, profile, model, language, prompt, tool, started_at)
-                         VALUES ('full', 'running', ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                        params![settings, cfg.profile, cfg.asr_model, cfg.asr.language, cfg.asr.prompt, tool(), now()],
+                        "INSERT INTO run (kind, status, config_json, profile, profile_json, profile_hash, model,
+                            language, prompt, tool, started_at)
+                         VALUES ('full', 'running', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        params![
+                            settings,
+                            cfg.profile,
+                            profile_json,
+                            profile_hash,
+                            cfg.asr_model,
+                            cfg.asr.language,
+                            cfg.asr.prompt,
+                            tool(),
+                            now()
+                        ],
                     )
                     .map_err(|e| self.sql(e))?;
                 (self.conn.last_insert_rowid(), Resume::default())
