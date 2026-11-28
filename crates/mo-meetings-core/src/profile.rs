@@ -262,7 +262,7 @@ impl Profiles {
 }
 
 /// A profile with its parents merged in. `None` fields leave the run's default.
-#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Resolved {
     pub name: String,
     /// The profile files, base first.
@@ -349,9 +349,19 @@ impl Resolved {
         Ok(())
     }
 
+    /// SHA-256 (hex) of the resolved values, without the source paths: changes when an edit of the profile
+    /// (or of a profile it extends, or its prompt file) changes what it sets, not when the files move.
+    pub fn hash(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let values = Resolved { sources: Vec::new(), ..self.clone() };
+        let json = serde_json::to_vec(&values).unwrap_or_default();
+        Sha256::digest(json).iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     /// Writes the profile's values into `cfg` (callers apply explicit options afterwards).
     pub fn apply(&self, cfg: &mut Config) -> Result<()> {
         cfg.profile = Some(self.name.clone());
+        cfg.profile_snapshot = Some(self.clone());
         if let Some(l) = &self.language {
             cfg.asr.language = asr::parse_language(l)?;
         }
