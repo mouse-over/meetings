@@ -198,11 +198,10 @@ fn transcribe(args: TranscribeArgs) -> anyhow::Result<()> {
     if std::path::absolute(&output)? == std::path::absolute(&input)? {
         return Err(invalid("output would overwrite the input"));
     }
-    if let Some(p) = &project {
-        let same = |f: &Path| std::fs::canonicalize(f).ok() == std::fs::canonicalize(p.path()).ok();
-        if same(&output) || (args.json && same(&output.with_extension("json"))) {
-            return Err(invalid("output would overwrite the project"));
-        }
+    if let Some(p) = &project
+        && (p.is_project_file(&output) || (args.json && p.is_project_file(&output.with_extension("json"))))
+    {
+        return Err(invalid("output would overwrite the project"));
     }
     let mut cfg = Config { threads: args.threads as usize, ..Default::default() };
     match &args.profile {

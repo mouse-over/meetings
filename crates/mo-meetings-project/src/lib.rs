@@ -324,6 +324,12 @@ impl Project {
         &self.path
     }
 
+    /// Whether writing to `path` would write the project file (same file through `..`, a symlink or a hard
+    /// link). A path that does not exist is not the project.
+    pub fn is_project_file(&self, path: &Path) -> bool {
+        same_file::is_same_file(path, &self.path).unwrap_or(false)
+    }
+
     fn migrate(&mut self) -> Result<()> {
         let path = self.path.clone();
         let sql = |source| Error::Sqlite { path: path.clone(), source };

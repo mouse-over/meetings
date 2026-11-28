@@ -110,6 +110,13 @@ fn creates_and_reopens_a_project_and_rejects_other_files() {
     let e = Project::open(&path).err().unwrap();
     assert!(matches!(e, Error::NewerSchema { found: 99, supported: 2, .. }), "{e}");
     assert!(matches!(Project::open(&d.join("missing.mom")), Err(Error::Core(_))));
+
+    // Paths that write the project file: through `..`, a hard link; other and missing files do not.
+    std::fs::create_dir_all(d.join("sub")).unwrap();
+    std::fs::hard_link(&path, d.join("hard.mom")).unwrap();
+    assert!(p.is_project_file(&d.join("sub/../meeting.mom")));
+    assert!(p.is_project_file(&d.join("hard.mom")));
+    assert!(!p.is_project_file(&rec) && !p.is_project_file(&d.join("new.vtt")));
 }
 
 #[test]
