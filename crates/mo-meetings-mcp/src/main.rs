@@ -218,10 +218,11 @@ impl MeetingsServer {
             if output == input || json_path == input {
                 return Err(message(Error::InvalidInput("output would overwrite the input".into())));
             }
-            if let Some(p) = &project
-                && (output == p.path() || json_path == p.path())
-            {
-                return Err(message(Error::InvalidInput("output would overwrite the project".into())));
+            if let Some(p) = &project {
+                let same = |f: &Path| std::fs::canonicalize(f).ok() == std::fs::canonicalize(p.path()).ok();
+                if same(&output) || same(&json_path) {
+                    return Err(message(Error::InvalidInput("output would overwrite the project".into())));
+                }
             }
             let (tr, saved) = match &mut project {
                 Some(p) => {

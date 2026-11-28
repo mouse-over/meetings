@@ -195,14 +195,14 @@ fn transcribe(args: TranscribeArgs) -> anyhow::Result<()> {
         (None, None) => return Err(invalid("no recording given")),
     };
     let output = args.output.clone().unwrap_or_else(|| input.with_extension("vtt"));
-    let out_abs = std::path::absolute(&output)?;
-    if out_abs == std::path::absolute(&input)? {
+    if std::path::absolute(&output)? == std::path::absolute(&input)? {
         return Err(invalid("output would overwrite the input"));
     }
-    if let Some(p) = &project
-        && (out_abs == p.path() || (args.json && out_abs.with_extension("json") == p.path()))
-    {
-        return Err(invalid("output would overwrite the project"));
+    if let Some(p) = &project {
+        let same = |f: &Path| std::fs::canonicalize(f).ok() == std::fs::canonicalize(p.path()).ok();
+        if same(&output) || (args.json && same(&output.with_extension("json"))) {
+            return Err(invalid("output would overwrite the project"));
+        }
     }
     let mut cfg = Config { threads: args.threads as usize, ..Default::default() };
     match &args.profile {

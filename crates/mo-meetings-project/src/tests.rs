@@ -306,6 +306,38 @@ fn opens_a_schema_1_project_and_adds_the_profile_columns() {
     let runs = p.runs().unwrap();
     assert_eq!((runs[0].profile.as_deref(), runs[0].profile_hash.as_deref()), (Some("team"), None));
     assert_eq!(p.profile_snapshot(runs[0].id).unwrap(), None);
-    // The run predates snapshots: any version of the profile counts as changed since then.
-    assert_eq!(p.profile_changed(&Resolved { name: "team".into(), ..Default::default() }).unwrap(), Some(runs[0].id));
+    // The run predates snapshots: nothing to compare with.
+    assert_eq!(p.profile_changed(&Resolved { name: "team".into(), ..Default::default() }).unwrap(), None);
+}
+
+#[test]
+fn an_edited_profile_does_not_resume_or_rewrite_a_run_of_the_old_version() {
+    let d = tmp("profile-resume");
+    let rec = d.join("meeting.wav");
+    write_recording(&rec, 3);
+    let mut p = Project::create(&d.join("m.mom"), &rec).unwrap();
+    // `--profile team --language en`: the override hides the profile's language from the settings.
+    let with = |r: &Resolved| {
+        let mut cfg = Config::default();
+        r.apply(&mut cfg).unwrap();
+        cfg.asr.language = Some("en".into());
+        cfg
+    };
+    let team = Resolved { name: "team".into(), language: Some("cs".into()), ..Default::default() };
+    let cfg = with(&team);
+    let first = run(&mut p, &cfg, Some(2), &mut FakeDiarizer::default(), &mut FakeAsr::default());
+    assert!(first.is_err());
+    let first_id = p.runs().unwrap()[0].id;
+
+    let edited = Resolved { language: Some("de".into()), ..team.clone() };
+    let cfg2 = with(&edited);
+    assert_eq!(cfg.settings_json(), cfg2.settings_json());
+    let out = run(&mut p, &cfg2, None, &mut FakeDiarizer::default(), &mut FakeAsr::default()).unwrap();
+    assert_ne!(out.run_id, first_id);
+    assert_eq!(p.profile_snapshot(first_id).unwrap(), Some(team.clone()));
+
+    // The old version still resumes its own run.
+    let out = run(&mut p, &cfg, None, &mut FakeDiarizer::default(), &mut FakeAsr::default()).unwrap();
+    assert_eq!((out.run_id, out.resumed_chunks), (first_id, 2));
+    assert_eq!(p.profile_snapshot(first_id).unwrap(), Some(team));
 }

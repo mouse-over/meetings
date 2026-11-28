@@ -437,7 +437,7 @@ impl Project {
     }
 
     /// The latest run that used a profile named like `profile` when that run's snapshot differs from it: an
-    /// edit of the profile since then. A new run with the edited profile is a new pass; earlier runs keep theirs.
+    /// edit of the profile since then (runs from before snapshots are not compared). A new run with the edited profile is a new pass; earlier runs keep theirs.
     pub fn profile_changed(&self, profile: &Resolved) -> Result<Option<i64>> {
         let last: Option<(i64, Option<String>)> = self
             .conn
@@ -448,11 +448,12 @@ impl Project {
             )
             .optional()
             .map_err(|e| self.sql(e))?;
-        Ok(last.filter(|(_, hash)| hash.as_deref() != Some(profile.hash().as_str())).map(|(id, _)| id))
+        // A run from before snapshots (no hash) cannot tell.
+        Ok(last.filter(|(_, hash)| hash.as_ref().is_some_and(|h| *h != profile.hash())).map(|(id, _)| id))
     }
 
     /// Transcribes the project's recording with `cfg` and stores the run. An unfinished full run with the same
-    /// settings is resumed: its diarization and finished chunks are reused, the remaining chunks transcribed.
+    /// settings and profile snapshot is resumed: its diarization and finished chunks are reused, the remaining chunks transcribed.
     pub fn transcribe(
         &mut self,
         cfg: &Config,
@@ -479,8 +480,9 @@ impl Project {
             .conn
             .query_row(
                 "SELECT id FROM run WHERE kind = 'full' AND status != 'done' AND config_json = ?1
+                    AND profile_hash IS ?2
                  ORDER BY id DESC LIMIT 1",
-                [&settings],
+                params![settings, profile_hash],
                 |r| r.get(0),
             )
             .optional()
@@ -489,9 +491,8 @@ impl Project {
             Some(id) => {
                 self.conn
                     .execute(
-                        "UPDATE run SET status = 'running', error = NULL, profile = ?2, profile_json = ?3,
-                            profile_hash = ?4, tool = ?5 WHERE id = ?1",
-                        params![id, cfg.profile, profile_json, profile_hash, tool()],
+                        "UPDATE run SET status = 'running', error = NULL, tool = ?2 WHERE id = ?1",
+                        params![id, tool()],
                     )
                     .map_err(|e| self.sql(e))?;
                 (id, self.load_resume(id)?)
