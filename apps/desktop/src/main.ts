@@ -1,5 +1,5 @@
-// Download the models on first start, then pick a recording, set the options, run the pipeline in the back-end and
-// follow its progress, then play the recording next to its transcript.
+// Download the models on first start, then create or open a project (or just pick a recording), set the options, run
+// the pipeline in the back-end and follow its progress, then play the recording next to its transcript.
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
@@ -24,6 +24,30 @@ interface RunResult {
   numSpeakers: number;
   processingS: number;
   cues: Cue[];
+}
+
+interface Options {
+  asrModel: string;
+  language: string;
+  prompt: string;
+  numSpeakers: number | null;
+}
+
+interface Project {
+  path: string;
+  recording: string;
+  /** Why the recording can't be used (moved or replaced); the transcript can still be read. */
+  recordingProblem: string | null;
+  audioKept: boolean;
+  unfinished: { run: number; chunks: number; chunksDone: number } | null;
+  /** Settings of the unfinished run, else of the run whose transcript is shown. */
+  options: Options | null;
+  result: RunResult | null;
+}
+
+interface RecentProject {
+  path: string;
+  exists: boolean;
 }
 
 interface Exported {
@@ -55,6 +79,7 @@ type DownloadEvent =
   | { kind: "progress"; id: string; index: number; count: number; done: number; total: number }
   | { kind: "retrying"; id: string; attempt: number; message: string };
 
+const PROJECT_FILTERS = [{ name: "mo-meetings project", extensions: ["mom"] }];
 const ASR_MODELS = ["whisper-large-v3-turbo", "whisper-large-v3"];
 const ASR_KEY = "asrModel";
 
@@ -84,6 +109,17 @@ const mediaError = $("media-error");
 const cueList = $<HTMLOListElement>("cues");
 const exportButton = $<HTMLButtonElement>("export");
 const exportStatus = $("export-status");
+const newProjectButton = $<HTMLButtonElement>("new-project");
+const openProjectButton = $<HTMLButtonElement>("open-project");
+const recentBox = $<HTMLDetailsElement>("recent");
+const recentList = $<HTMLUListElement>("recent-list");
+const projectBox = $("project");
+const projectNote = $("project-note");
+const locateButton = $<HTMLButtonElement>("locate");
+const languageSelect = $<HTMLSelectElement>("language");
+const speakersInput = $<HTMLInputElement>("speakers");
+const promptInput = $<HTMLTextAreaElement>("prompt");
+const keepAudio = $<HTMLInputElement>("keep-audio");
 const setupBox = $("setup");
 const asrSelect = $<HTMLSelectElement>("asr-model");
 const neededBody = $<HTMLTableElement>("needed").tBodies[0];
@@ -94,6 +130,10 @@ const downloadBar = $<HTMLProgressElement>("download-bar");
 const downloadText = $("download-text");
 
 let path: string | null = null;
+/** The open project; `null` when a recording is transcribed without one. */
+let project: Project | null = null;
+/** The form as filled from the open project's unfinished run: while it is unchanged, the run can be continued. */
+let unfinishedForm = "";
 /** The recording the shown transcript belongs to. */
 let runPath: string | null = null;
 let running = false;
@@ -170,6 +210,7 @@ function chooseAsrModel(m: string) {
     // Not remembered; the choice still applies now.
   }
   void refreshSetup();
+  setRunning(running);
 }
 
 function setDownloading(on: boolean) {
@@ -188,13 +229,170 @@ function onDownload(e: DownloadEvent) {
   downloadText.textContent = `Downloading ${e.id} (${e.index} of ${e.count}) · ${human(e.done)} of ${human(e.total)}`;
 }
 
+function readOptions(): Options {
+  const speakers = speakersInput.valueAsNumber;
+  return {
+    asrModel,
+    language: languageSelect.value,
+    prompt: promptInput.value,
+    numSpeakers: Number.isFinite(speakers) ? speakers : null,
+  };
+}
+
+/** The unfinished run to continue, unless a setting was changed since (then a new run starts). */
+function runToContinue(): number | null {
+  return project?.unfinished && JSON.stringify(readOptions()) === unfinishedForm ? project.unfinished.run : null;
+}
+
 function setRunning(on: boolean) {
   running = on;
-  runButton.disabled = on || path === null;
-  pickButton.disabled = on;
+  runButton.disabled = on || path === null || Boolean(project?.recordingProblem);
+  for (const b of [pickButton, newProjectButton, openProjectButton, locateButton]) b.disabled = on;
+  for (const b of recentList.querySelectorAll("button")) b.disabled = on || b.dataset.missing === "true";
   for (const el of form.querySelectorAll<HTMLInputElement>("input, select, textarea")) el.disabled = on;
-  runButton.textContent = on ? "Transcribing…" : "Transcribe";
+  keepAudio.disabled = on || Boolean(project?.audioKept);
+  runButton.textContent = on ? "Transcribing…" : runToContinue() !== null ? "Continue" : "Transcribe";
 }
+
+function fileName(p: string): string {
+  return p.slice(Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")) + 1);
+}
+
+function setRecording(p: string) {
+  path = p;
+  fileLabel.textContent = p;
+  fileLabel.classList.remove("muted");
+}
+
+function fillForm(o: Options) {
+  if (ASR_MODELS.includes(o.asrModel) && o.asrModel !== asrModel && !downloading) {
+    // Only for this project: the remembered choice stays.
+    asrModel = o.asrModel;
+    void refreshSetup();
+  }
+  if (![...languageSelect.options].some((l) => l.value === o.language)) {
+    languageSelect.add(new Option(o.language, o.language));
+  }
+  languageSelect.value = o.language;
+  promptInput.value = o.prompt;
+  speakersInput.value = o.numSpeakers === null ? "" : String(o.numSpeakers);
+}
+
+/** Shows `p` as the open project: its recording, settings and last transcript. */
+function showProject(p: Project) {
+  project = p;
+  $("project-name").textContent = fileName(p.path).replace(/\.mom$/i, "");
+  $("project-path").textContent = p.path;
+  projectBox.hidden = false;
+  recentBox.open = false;
+  setRecording(p.recording);
+  if (p.options) fillForm(p.options);
+  unfinishedForm = JSON.stringify(readOptions());
+  const u = p.unfinished;
+  const notes = [];
+  if (p.recordingProblem) notes.push(p.recordingProblem);
+  if (u && u.chunks > 0) {
+    notes.push(
+      `An unfinished run has ${u.chunksDone} of ${u.chunks} chunks done. ` +
+        "Continue it with the same settings, or change them to start a new run.",
+    );
+  } else if (u) notes.push("A run stopped before anything was transcribed.");
+  projectNote.textContent = notes.join(" ");
+  projectNote.hidden = notes.length === 0;
+  locateButton.hidden = p.recordingProblem === null;
+  $("keep-audio-row").hidden = false;
+  keepAudio.checked = p.audioKept;
+  setRunning(running);
+  runPath = p.recording;
+  if (p.result) showResult(p.result);
+  else hideResult();
+  void refreshRecent();
+}
+
+function hideResult() {
+  media.pause();
+  resultBox.hidden = true;
+}
+
+/** Runs a back-end command that returns the project to show. */
+async function openWith(command: string, args: Record<string, string>) {
+  errorBox.hidden = true;
+  try {
+    const p = await invoke<Project>(command, args);
+    $("progress").hidden = true;
+    showProject(p);
+  } catch (e) {
+    showError(e as RunError);
+    void refreshRecent();
+  }
+}
+
+async function refreshRecent() {
+  let recent: RecentProject[];
+  try {
+    recent = await invoke<RecentProject[]>("recent_projects");
+  } catch {
+    return;
+  }
+  recentBox.hidden = recent.length === 0;
+  recentList.replaceChildren(
+    ...recent.map((r) => {
+      const li = document.createElement("li");
+      const openButton = document.createElement("button");
+      openButton.type = "button";
+      openButton.className = "open";
+      openButton.dataset.missing = String(!r.exists);
+      const where = document.createElement("span");
+      where.className = "muted";
+      where.textContent = r.exists ? r.path : `${r.path} (not found)`;
+      openButton.append(`${fileName(r.path).replace(/\.mom$/i, "")} `, where);
+      openButton.addEventListener("click", () => void openWith("open_project", { path: r.path }));
+      const forget = document.createElement("button");
+      forget.type = "button";
+      forget.textContent = "×";
+      forget.title = "Remove from this list (the file stays)";
+      forget.setAttribute("aria-label", `Remove ${fileName(r.path)} from the list`);
+      forget.addEventListener("click", async () => {
+        try {
+          await invoke("forget_project", { path: r.path });
+        } catch (e) {
+          showError(e as RunError);
+        }
+        void refreshRecent();
+      });
+      li.append(openButton, forget);
+      return li;
+    }),
+  );
+  setRunning(running);
+}
+
+async function pickRecording(): Promise<string | null> {
+  const picked = await open({ multiple: false, directory: false, filters: [{ name: "Recordings", extensions: EXTENSIONS }] });
+  return typeof picked === "string" ? picked : null;
+}
+
+newProjectButton.addEventListener("click", async () => {
+  const recording = await pickRecording();
+  if (recording === null) return;
+  const target = await save({ defaultPath: withExtension(recording, "mom"), filters: PROJECT_FILTERS });
+  if (target !== null) await openWith("create_project", { path: target, recording });
+});
+
+openProjectButton.addEventListener("click", async () => {
+  const picked = await open({ multiple: false, directory: false, filters: PROJECT_FILTERS });
+  if (typeof picked === "string") await openWith("open_project", { path: picked });
+});
+
+locateButton.addEventListener("click", async () => {
+  if (project === null) return;
+  const { path: projectPath } = project;
+  const recording = await pickRecording();
+  if (recording !== null) await openWith("locate_recording", { path: projectPath, recording });
+});
+
+// The button says whether the run continues or a new one starts.
+form.addEventListener("input", () => setRunning(running));
 
 setupBox.addEventListener("change", (ev) => {
   const t = ev.target as HTMLInputElement;
@@ -262,6 +460,14 @@ function onProgress(p: ProgressEvent) {
   }
   const li = stagesList.querySelector<HTMLLIElement>(`[data-stage="${p.stage}"]`);
   if (!li) return;
+  if (p.stage === "transcribe") {
+    // A continued run takes the speakers over from before the interruption.
+    const speakers = stagesList.querySelector<HTMLLIElement>('[data-stage="diarize"][data-state="pending"]');
+    if (speakers) {
+      speakers.dataset.state = "done";
+      speakers.textContent = "Speakers from the interrupted run";
+    }
+  }
   const label = STAGES.find(([s]) => s === p.stage)?.[1] ?? p.stage;
   li.dataset.state = p.kind === "started" ? "active" : "done";
   li.textContent = p.kind === "started" ? `${label}…` : `${label} (${p.seconds.toFixed(1)} s)`;
@@ -297,14 +503,16 @@ function showResult(r: RunResult) {
       return li;
     }),
   );
-  loadMedia(runPath);
+  loadMedia(project?.recordingProblem ? null : runPath);
   resultBox.hidden = false;
 }
 
-/** Plays the recording from the asset protocol; the dialog allowed the picked file in its scope. */
+/** Plays the recording from the asset protocol; the dialog (or opening the project) allowed the file in its scope. */
 function loadMedia(p: string | null) {
   mediaError.hidden = true;
+  $("player").hidden = p === null;
   if (p === null) {
+    resultBox.classList.add("audio-only");
     media.removeAttribute("src");
     media.load();
     return;
@@ -361,16 +569,18 @@ cueList.addEventListener("click", (ev) => {
   void media.play().catch(() => {});
 });
 
-/** The recording's path with `.vtt` in place of its extension, like the CLI's default output. */
-function defaultVttPath(p: string): string {
+/** `p` with another extension, e.g. the recording's `.vtt` like the CLI's default output. */
+function withExtension(p: string, ext: string): string {
   const dot = p.lastIndexOf(".");
   const base = dot > Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")) ? p.slice(0, dot) : p;
-  return `${base}.vtt`;
+  return `${base}.${ext}`;
 }
 
 exportButton.addEventListener("click", async () => {
   if (runPath === null) return;
-  const target = await save({ defaultPath: defaultVttPath(runPath), filters: [{ name: "WebVTT", extensions: ["vtt"] }] });
+  // The folder of a recording that is gone may be gone too.
+  const base = project?.recordingProblem ? project.path : runPath;
+  const target = await save({ defaultPath: withExtension(base, "vtt"), filters: [{ name: "WebVTT", extensions: ["vtt"] }] });
   if (target === null) return;
   errorBox.hidden = true;
   try {
@@ -384,32 +594,32 @@ exportButton.addEventListener("click", async () => {
 });
 
 pickButton.addEventListener("click", async () => {
-  const picked = await open({ multiple: false, directory: false, filters: [{ name: "Recordings", extensions: EXTENSIONS }] });
-  if (typeof picked !== "string") return;
-  path = picked;
-  fileLabel.textContent = picked;
-  fileLabel.classList.remove("muted");
+  const picked = await pickRecording();
+  if (picked === null) return;
+  if (project) {
+    project = null;
+    projectBox.hidden = true;
+    $("keep-audio-row").hidden = true;
+    $("progress").hidden = true;
+    hideResult();
+  }
+  setRecording(picked);
   setRunning(running);
 });
 
 form.addEventListener("submit", async (ev) => {
   ev.preventDefault();
   if (running || path === null) return;
-  const speakers = $<HTMLInputElement>("speakers").valueAsNumber;
-  const options = {
-    asrModel,
-    language: $<HTMLSelectElement>("language").value,
-    prompt: $<HTMLTextAreaElement>("prompt").value,
-    numSpeakers: Number.isFinite(speakers) ? speakers : null,
-  };
+  const options = readOptions();
+  const projectRun = project && { path: project.path, resumeRun: runToContinue(), keepAudio: keepAudio.checked };
   errorBox.hidden = true;
-  resultBox.hidden = true;
-  media.pause();
+  projectNote.hidden = true;
+  hideResult();
   runPath = path;
   resetProgress();
   setRunning(true);
   try {
-    await invoke("start_run", { path, options });
+    await invoke("start_run", { path, project: projectRun, options });
   } catch (e) {
     setRunning(false);
     $("progress").hidden = true;
@@ -417,14 +627,28 @@ form.addEventListener("submit", async (ev) => {
   }
 });
 
+/** Shows the open project as the run left it; false without a project. */
+async function reloadProject(): Promise<boolean> {
+  if (project === null) return false;
+  try {
+    showProject(await invoke<Project>("open_project", { path: project.path }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 void listen<ProgressEvent>("run-progress", (e) => onProgress(e.payload));
 void listen<RunResult>("run-finished", (e) => {
   setRunning(false);
-  showResult(e.payload);
+  void reloadProject().then((shown) => {
+    if (!shown) showResult(e.payload);
+  });
 });
 void listen<RunError>("run-failed", (e) => {
   setRunning(false);
   showError(e.payload);
+  void reloadProject();
   if (e.payload.kind === "modelMissing") void refreshSetup();
 });
 void listen<DownloadEvent>("download-progress", (e) => onDownload(e.payload));
@@ -440,3 +664,4 @@ void listen<RunError>("download-failed", (e) => {
 });
 
 void refreshSetup();
+void refreshRecent();

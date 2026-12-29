@@ -1,8 +1,8 @@
 # Implementation roadmap
 
 Recommended order for the open issues (state 2026-11-13). Milestones group features by theme; this file says what
-to build first. Done so far: M0 (library, CLI, eval), MCP server (#10), desktop scaffold (#4) and the run with
-progress (#5).
+to build first. Done so far: M0 (library, CLI, eval), MCP server (#10), desktop scaffold (#4), the run with
+progress (#5) and project files (#31).
 
 Rules behind the order:
 

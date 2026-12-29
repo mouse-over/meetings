@@ -32,6 +32,10 @@ struct TranscribeParams {
     /// run that was interrupted or cancelled with the same settings continues from the next chunk.
     #[serde(default)]
     project: Option<String>,
+    /// With `project`: keep the decoded audio next to it (`<project>.audio`, about 230 MB per hour) so later runs
+    /// skip decoding. Once kept, it is used without this.
+    #[serde(default)]
+    keep_audio: bool,
     /// Settings profile (see the `profiles` tool). The other parameters override its values.
     #[serde(default)]
     profile: Option<String>,
@@ -155,6 +159,7 @@ impl MeetingsServer {
         if output.as_ref().is_some_and(|o| o.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"))) {
             return Err(message(Error::InvalidInput("output must not have a .json extension".into())));
         }
+        let keep_audio = p.keep_audio;
         let mut cfg = Config::default();
         let mut warnings = Vec::new();
         if let Some(name) = p.profile.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
@@ -197,6 +202,9 @@ impl MeetingsServer {
                 Some(path) => Some(Project::open_or_create(path, input.as_deref()).map_err(project_message)?.0),
                 None => None,
             };
+            if let Some(p) = &mut project {
+                p.keep_audio(keep_audio);
+            }
             let profile_note = match (&project, &cfg.profile_snapshot) {
                 (Some(p), Some(r)) => p.profile_changed(r).map_err(project_message)?.map(|run| {
                     format!(

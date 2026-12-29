@@ -99,6 +99,9 @@ path (`mo-meetings transcribe new/place.mp4 --project meeting.mom`) and the proj
 (size and a hash of its start). A project that moved together with its recording finds it on its own. With an
 existing project the recording can be left out: `mo-meetings transcribe --project meeting.mom`.
 
+`--keep-audio` also keeps the decoded audio next to the project (`meeting.mom.audio`, about 230 MB per hour), so
+later runs of the project skip decoding. Once the file is there it is used without the option; delete it any time.
+
 A run started with `--profile` keeps a copy of the profile as it was resolved (values and a hash), so the project
 still records what the profile set after its files change or go away. When the profile was edited since the last
 run that used it, the CLI prints a note (MCP: a `warnings` entry); the edited profile applies to the new run only,
@@ -121,7 +124,7 @@ to MCP clients over stdio:
   the project is created for `path` when missing, `path` can be left out once it exists (or gives the recording's
   new place when it moved), and the result adds `project_path`, `run_id` and `resumed_chunks`. A cancelled tool
   call stops after the chunk in progress; calling `transcribe` again with the same project and settings continues
-  from there.
+  from there. `keep_audio` works like the CLI's `--keep-audio`.
 - `profiles(path?)` lists the settings profiles and, given a recording, which ones match its file name.
 - `diarize(path, num_speakers?, output?)` writes speaker turns to `<input>.turns.json` and returns the path.
 
@@ -149,11 +152,13 @@ A transcription can take minutes; if the client times out tool calls, raise its 
 ## Desktop app
 
 `apps/desktop` is a Tauri v2 app (M1): open a recording, transcribe it with progress, play it next to the synced
-transcript and export VTT and JSON. On first start (or when the chosen whisper model is missing) it downloads the
-models into the same cache as the CLI (`MO_MEETINGS_MODELS_DIR` is respected), with progress, SHA-256 verification
-and automatic retries that resume the partial file. Building it needs Rust 1.90+, Node.js 22 and, on Linux, the
-[Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) (`libwebkit2gtk-4.1-dev`, `libxdo-dev`,
-`librsvg2-dev`).
+transcript and export VTT and JSON. "New project…" creates a project file for a recording, "Open project…" and the
+list of recent projects reopen one: its transcript and settings are shown, a run that was interrupted continues, and
+a recording that moved can be located. Projects are the same files the CLI and the MCP server use. On first start (or
+when the chosen whisper model is missing) it downloads the models into the same cache as the CLI
+(`MO_MEETINGS_MODELS_DIR` is respected), with progress, SHA-256 verification and automatic retries that resume the
+partial file. Building it needs Rust 1.90+, Node.js 22 and, on Linux, the [Tauri
+prerequisites](https://v2.tauri.app/start/prerequisites/) (`libwebkit2gtk-4.1-dev`, `libxdo-dev`, `librsvg2-dev`).
 
 ```sh
 cd apps/desktop

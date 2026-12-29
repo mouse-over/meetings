@@ -20,6 +20,7 @@ metal = ["mo-meetings-core/metal"]
 
 [dependencies]
 mo-meetings-core.workspace = true
+mo-meetings-project.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # protocol-asset: the player loads the picked recording through asset://

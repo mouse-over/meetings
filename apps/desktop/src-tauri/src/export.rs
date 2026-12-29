@@ -4,6 +4,7 @@
 use crate::run::{ErrorKind, RunError};
 use mo_meetings_core::pipeline::Metadata;
 use mo_meetings_core::{Cue, vtt};
+use mo_meetings_project::is_same_file;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -13,6 +14,8 @@ use tauri::State;
 pub struct Finished {
     /// The recording the transcript belongs to.
     pub input: PathBuf,
+    /// The project file the run is stored in.
+    pub project: Option<PathBuf>,
     pub cues: Vec<Cue>,
     pub meta: Metadata,
 }
@@ -38,6 +41,11 @@ fn write(run: &Finished, vtt_path: &Path) -> Result<Exported, RunError> {
     let json_path = vtt_path.with_extension("json");
     if vtt_path == run.input || json_path == run.input {
         return Err(RunError::new(ErrorKind::Input, "Pick another name: this would overwrite the recording."));
+    }
+    if let Some(p) = &run.project
+        && (is_same_file(vtt_path, p) || is_same_file(&json_path, p))
+    {
+        return Err(RunError::new(ErrorKind::Input, "Pick another name: this would overwrite the project."));
     }
     let json = serde_json::to_string_pretty(&run.meta)
         .map_err(|e| RunError::new(ErrorKind::Processing, format!("Could not write the metadata: {e}")))?
@@ -67,6 +75,7 @@ mod tests {
     fn finished(input: &Path) -> Finished {
         Finished {
             input: input.to_path_buf(),
+            project: None,
             cues: vec![
                 Cue { start: 0.5, end: 2.0, speaker: 1, text: "Ahoj <všichni> & vítejte".into() },
                 Cue { start: 2.0, end: 3.25, speaker: 2, text: "Díky.".into() },
@@ -116,13 +125,18 @@ mod tests {
     }
 
     #[test]
-    fn refuses_to_overwrite_the_recording() {
+    fn refuses_to_overwrite_the_recording_or_the_project() {
         let dir = tmp("overwrite");
         for input in ["meeting.vtt", "meeting.json"] {
             let e = write(&finished(&dir.join(input)), &dir.join("meeting.vtt")).unwrap_err();
             assert_eq!(e.kind, ErrorKind::Input);
         }
         assert!(!dir.join("meeting.vtt").exists());
+        let project = dir.join("project.json");
+        std::fs::write(&project, "work").unwrap();
+        let run = Finished { project: Some(project.clone()), ..finished(&dir.join("meeting.mp4")) };
+        assert_eq!(write(&run, &dir.join("project.vtt")).unwrap_err().kind, ErrorKind::Input);
+        assert_eq!(std::fs::read_to_string(&project).unwrap(), "work");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

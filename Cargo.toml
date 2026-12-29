@@ -29,7 +29,8 @@ mo-meetings-project = { path = "crates/mo-meetings-project" }
 anyhow = "1.0.104"
 thiserror = "2.0.21"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0.154"
+# float_roundtrip: settings and profile snapshots read back from a project must equal what was stored
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 symphonia = { version = "0.6.1", default-features = false, features = ["opt-simd", "isomp4", "aac", "wav", "pcm", "mp3", "flac", "mkv", "ogg", "vorbis", "caf", "aiff", "alac"] }
 rubato = "5.0.1"
 whisper-rs = "0.16.0"

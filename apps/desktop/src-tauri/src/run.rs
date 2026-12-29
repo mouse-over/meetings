@@ -1,11 +1,12 @@
-//! Runs `pipeline::run` on a worker thread and reports to the front-end through events:
+//! Runs the pipeline (in a project when one is open) on a worker thread and reports to the front-end through events:
 //! `run-progress` ([`ProgressEvent`]), then either `run-finished` ([`RunResult`]) or `run-failed` ([`RunError`]).
 
 use crate::export::{Finished, LastRun};
-use mo_meetings_core::pipeline::{self, Config, Progress, Stage};
+use mo_meetings_core::pipeline::{self, Config, Metadata, Progress, Stage, Transcript};
 use mo_meetings_core::{Cue, Error};
+use mo_meetings_project::Project;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
@@ -13,6 +14,28 @@ use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 /// Whether a run is in progress; one run at a time (the models take several GB of memory).
 #[derive(Default)]
 pub struct Running(Arc<AtomicBool>);
+
+impl Running {
+    /// An error while a run is in progress: opening a project then would replace what the run exports.
+    pub fn check_idle(&self) -> Result<(), RunError> {
+        if self.0.load(Ordering::SeqCst) { Err(busy()) } else { Ok(()) }
+    }
+}
+
+fn busy() -> RunError {
+    RunError::new(ErrorKind::Busy, "A recording is already being processed.")
+}
+
+/// The project a run is stored in.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRun {
+    path: PathBuf,
+    /// Continue this unfinished run with the settings stored in it (the options are ignored).
+    resume_run: Option<i64>,
+    /// Keep the decoded audio next to the project.
+    keep_audio: bool,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,6 +95,17 @@ pub struct RunResult {
     cues: Vec<Cue>,
 }
 
+impl RunResult {
+    pub fn new(cues: &[Cue], meta: &Metadata) -> Self {
+        Self {
+            audio_duration_s: meta.audio_duration_s,
+            num_speakers: meta.num_speakers,
+            processing_s: meta.timings.total_s,
+            cues: cues.to_vec(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ErrorKind {
@@ -90,7 +124,7 @@ pub enum ErrorKind {
 #[derive(Clone, Debug, Serialize)]
 pub struct RunError {
     pub(crate) kind: ErrorKind,
-    message: String,
+    pub(crate) message: String,
 }
 
 impl RunError {
@@ -140,6 +174,21 @@ fn config(o: RunOptions) -> Result<Config, RunError> {
     Ok(cfg)
 }
 
+fn transcribe(
+    recording: &Path,
+    project: Option<&ProjectRun>,
+    mut cfg: Config,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<Transcript, RunError> {
+    let Some(pr) = project else { return Ok(pipeline::run(recording, &cfg, progress)?) };
+    let mut p = Project::open(&pr.path)?;
+    if let Some(id) = pr.resume_run {
+        cfg = p.run_config(id)?;
+    }
+    p.keep_audio(pr.keep_audio);
+    Ok(p.transcribe(&cfg, progress, &AtomicBool::new(false))?.transcript)
+}
+
 /// Clears the running flag when the worker ends, also on panic.
 struct ClearOnDrop(Arc<AtomicBool>);
 
@@ -149,18 +198,20 @@ impl Drop for ClearOnDrop {
     }
 }
 
-/// Starts a run and returns at once; progress and the outcome arrive as events.
+/// Starts a run of the recording `path` (stored in `project` when given) and returns at once; progress and the
+/// outcome arrive as events.
 #[tauri::command]
 pub fn start_run<R: Runtime>(
     app: AppHandle<R>,
     running: State<'_, Running>,
     last: State<'_, LastRun>,
     path: PathBuf,
+    project: Option<ProjectRun>,
     options: RunOptions,
 ) -> Result<(), RunError> {
     let cfg = config(options)?;
     if running.0.swap(true, Ordering::SeqCst) {
-        return Err(RunError::new(ErrorKind::Busy, "A recording is already being processed."));
+        return Err(busy());
     }
     last.set(None);
     let guard = ClearOnDrop(running.0.clone());
@@ -168,7 +219,7 @@ pub fn start_run<R: Runtime>(
         .name("pipeline".into())
         .spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                pipeline::run(&path, &cfg, &mut |p| {
+                transcribe(&path, project.as_ref(), cfg, &mut |p| {
                     let _ = app.emit("run-progress", ProgressEvent::from(p));
                 })
             }));
@@ -176,17 +227,13 @@ pub fn start_run<R: Runtime>(
             drop(guard);
             let _ = match outcome {
                 Ok(Ok(tr)) => {
-                    let result = RunResult {
-                        audio_duration_s: tr.meta.audio_duration_s,
-                        num_speakers: tr.meta.num_speakers,
-                        processing_s: tr.meta.timings.total_s,
-                        cues: tr.cues.clone(),
-                    };
+                    let result = RunResult::new(&tr.cues, &tr.meta);
+                    let project = project.map(|p| p.path);
                     // Stored before the event, so the front-end can export as soon as it shows the transcript.
-                    app.state::<LastRun>().set(Some(Finished { input: path, cues: tr.cues, meta: tr.meta }));
+                    app.state::<LastRun>().set(Some(Finished { input: path, project, cues: tr.cues, meta: tr.meta }));
                     app.emit("run-finished", result)
                 }
-                Ok(Err(e)) => app.emit("run-failed", RunError::from(e)),
+                Ok(Err(e)) => app.emit("run-failed", e),
                 Err(_) => {
                     app.emit("run-failed", RunError::new(ErrorKind::Processing, "Processing failed unexpectedly."))
                 }
