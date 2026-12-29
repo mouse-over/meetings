@@ -9,6 +9,24 @@
   </head>
   <body>
     <main id="app">
+      <section id="projects">
+        <div class="row">
+          <button type="button" id="new-project">New project…</button>
+          <button type="button" id="open-project">Open project…</button>
+          <span class="muted">A project saves the transcript and continues a run that was interrupted.</span>
+        </div>
+        <details id="recent" open hidden>
+          <summary>Recent projects</summary>
+          <ul id="recent-list"></ul>
+        </details>
+        <div id="project" hidden>
+          <h1 id="project-name"></h1>
+          <p id="project-path" class="muted"></p>
+          <p id="project-note" role="status" hidden></p>
+          <button type="button" id="locate" hidden>Locate recording…</button>
+        </div>
+      </section>
+
       <section id="setup" hidden>
         <h1>Download the models</h1>
         <p>
@@ -74,6 +92,11 @@
             <textarea id="prompt" rows="2" placeholder="Names and domain terms, e.g. backend, deploy, Kubernetes"></textarea>
           </label>
         </div>
+        <label id="keep-audio-row" hidden>
+          <input type="checkbox" id="keep-audio" />
+          Keep the decoded audio next to the project
+          <span class="muted">· later runs skip decoding, about 230 MB per hour</span>
+        </label>
         <button type="submit" id="run" disabled>Transcribe</button>
       </form>
 

@@ -55,8 +55,90 @@ form {
   color: GrayText;
 }
 
-#file {
+#file,
+#project-path {
   word-break: break-all;
+}
+
+#projects {
+  display: grid;
+  gap: 0.75rem;
+}
+
+#projects .row {
+  flex-wrap: wrap;
+}
+
+.row button {
+  flex-shrink: 0;
+}
+
+#recent-list {
+  display: grid;
+  gap: 0.125rem;
+  margin: 0.5rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+#recent-list li {
+  display: flex;
+  gap: 0.25rem;
+}
+
+#recent-list button {
+  padding: 0.375rem 0.625rem;
+  border: 0;
+  border-radius: 0.25rem;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+#recent-list button:disabled {
+  cursor: default;
+  color: GrayText;
+}
+
+#recent-list button:hover:enabled {
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+
+#recent-list .open {
+  flex: 1;
+  min-width: 0;
+  word-break: break-all;
+}
+
+#recent-list .open .muted {
+  font-size: 0.875rem;
+}
+
+#project {
+  display: grid;
+  gap: 0.375rem;
+  justify-items: start;
+}
+
+#project h1,
+#project p {
+  margin: 0;
+}
+
+#project h1 {
+  font-size: 1.25rem;
+}
+
+#project-note {
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.375rem;
+  background: color-mix(in srgb, #e90 18%, transparent);
+}
+
+#keep-audio-row {
+  font-size: 0.875rem;
 }
 
 #stages {

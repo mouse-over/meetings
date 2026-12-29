@@ -348,3 +348,62 @@ fn an_edited_profile_does_not_resume_or_rewrite_a_run_of_the_old_version() {
     assert_eq!((out.run_id, out.resumed_chunks), (first_id, 2));
     assert_eq!(p.profile_snapshot(first_id).unwrap(), Some(team));
 }
+
+#[test]
+fn reads_back_the_finished_transcript_and_the_settings_of_an_interrupted_run() {
+    let d = tmp("reopen");
+    let rec = d.join("meeting.wav");
+    write_recording(&rec, 3);
+    let path = d.join("m.mom");
+    let mut p = Project::create(&path, &rec).unwrap();
+    assert!(p.transcript().unwrap().is_none());
+    let done = run(&mut p, &Config::default(), None, &mut FakeDiarizer::default(), &mut FakeAsr::default()).unwrap();
+
+    // A second run with a profile that also sets cue rules, stopped half way.
+    let team = Resolved { name: "team".into(), language: Some("en".into()), ..Default::default() };
+    let mut cfg = Config::default();
+    team.apply(&mut cfg).unwrap();
+    cfg.cue_rules.max_pause = 0.4;
+    assert!(run(&mut p, &cfg, Some(2), &mut FakeDiarizer::default(), &mut FakeAsr::default()).is_err());
+    drop(p);
+
+    let mut p = Project::open(&path).unwrap();
+    let stored = p.transcript().unwrap().unwrap();
+    assert_eq!((stored.run_id, &stored.cues), (done.run_id, &done.transcript.cues));
+    assert_eq!(serde_json::to_value(&stored.meta).unwrap(), serde_json::to_value(&done.transcript.meta).unwrap());
+
+    let last = p.runs().unwrap().pop().unwrap();
+    let again = p.run_config(last.id).unwrap();
+    let out = run(&mut p, &again, None, &mut FakeDiarizer::default(), &mut FakeAsr::default()).unwrap();
+    assert_eq!((out.run_id, out.resumed_chunks), (last.id, 2));
+    assert_eq!(p.transcript().unwrap().unwrap().run_id, last.id);
+}
+
+#[test]
+fn keeps_the_decoded_audio_only_when_asked_and_only_for_its_recording() {
+    let d = tmp("audio");
+    let rec = d.join("meeting.wav");
+    write_recording(&rec, 3);
+    let mut p = Project::create(&d.join("m.mom"), &rec).unwrap();
+    let samples: Vec<f32> = (0..10_000).map(|i| (i as f32 * 0.1).sin()).collect();
+    let cache = p.audio_path();
+    assert_eq!(cache, d.join("m.mom.audio"));
+
+    DbStore { project: &mut p, run_id: 1 }.decoded(&samples, Decoder::Ffmpeg).unwrap();
+    assert!(!cache.exists());
+    p.keep_audio(true);
+    DbStore { project: &mut p, run_id: 1 }.decoded(&samples, Decoder::Ffmpeg).unwrap();
+    p.keep_audio(false);
+    let read = |p: &mut Project| DbStore { project: p, run_id: 1 }.cached_audio();
+    assert_eq!(read(&mut p), Some((samples, Decoder::Ffmpeg)));
+    assert!(!d.join("m.mom.audio.part").exists());
+
+    // The cache of another recording's project, and one cut short.
+    write_recording(&d.join("other.wav"), 5);
+    let mut other = Project::create(&d.join("other.mom"), &d.join("other.wav")).unwrap();
+    std::fs::copy(&cache, other.audio_path()).unwrap();
+    assert_eq!(read(&mut other), None);
+    let bytes = std::fs::read(&cache).unwrap();
+    std::fs::write(&cache, &bytes[..bytes.len() - 4]).unwrap();
+    assert_eq!(read(&mut p), None);
+}

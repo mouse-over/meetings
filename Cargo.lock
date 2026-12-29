@@ -2398,6 +2398,7 @@ name = "mo-meetings-desktop"
 version = "0.2.2"
 dependencies = [
  "mo-meetings-core",
+ "mo-meetings-project",
  "serde",
  "serde_json",
  "tauri",
@@ -2426,6 +2427,7 @@ dependencies = [
  "mo-meetings-core",
  "rusqlite",
  "same-file",
+ "serde",
  "serde_json",
  "sha2 0.11.1",
  "thiserror 2.0.21",

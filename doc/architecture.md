@@ -139,16 +139,24 @@ its first decoder only when a state is created, so `WhisperAsr` creates a state 
 then gives the same words in a full run, a resumed run or a re-run, and a resumed transcript equals an
 uninterrupted one.
 
-Not yet: the desktop app (New / Open / Recent), the MCP `project` parameter, the cache of decoded audio and the
-profile snapshot.
+A run started with a settings profile stores the resolved profile and its hash (`run.profile_json`,
+`profile_hash`); an unfinished run is resumed only with the same snapshot. `Project::run_config` rebuilds the
+`Config` of a stored run, `Project::transcript` reads the result of the full run that finished last.
+
+Decoded audio cache (optional, `Project::keep_audio`): `<project>.audio` next to the project, a JSON header line
+(format, size and hash of the recording, decoder, sample count) and the f32 samples, so a run from the cache gives
+the same words as one that decodes. It is a separate file because it is large (about 230 MB per hour) and can be
+deleted; a missing, damaged or foreign cache just means decoding again. `pipeline::run_with` asks the
+`RunStore` for it (`cached_audio`) and offers the audio it decoded (`decoded`).
 
 ## MCP server
 
 `mo-meetings-mcp` speaks MCP over stdio (stdout is the protocol, logs go to stderr). Tools:
 
-- `transcribe(path, profile?, language?, prompt?, num_speakers?, output?)`: runs `pipeline::run` on a blocking thread,
-  writes the VTT and the JSON metadata (default next to the input) and returns their paths with duration, speakers
-  and cue count (also as structured content), plus `Progress::Warning` messages as `warnings`.
+- `transcribe(path?, project?, keep_audio?, profile?, language?, prompt?, num_speakers?, output?)`: runs
+  `pipeline::run` on a blocking thread, writes the VTT and the JSON metadata (default next to the input) and returns
+  their paths with duration, speakers and cue count (also as structured content), plus `Progress::Warning` messages
+  as `warnings`.
 - `profiles(path?)`: the settings profiles, their files, and which match the recording's file name.
 - `diarize(path, num_speakers?, output?)`: writes the same JSON as `mo-meetings diarize` (default
   `<input>.turns.json`) and returns its path.
@@ -161,9 +169,13 @@ as tool results with `isError`; a missing model names `mo-meetings models downlo
 
 `apps/desktop` (Vite + vanilla TypeScript front-end, `src-tauri/` in the Cargo workspace) uses the core directly:
 
-- `run.rs` calls `pipeline::run` on a worker thread and forwards `Progress` as events; the front-end shows stages
-  and chunk progress, then plays the recording (HTML `<video>` from an asset URL) next to the synced transcript,
-  click-to-seek. `export.rs` writes the last run's VTT and JSON.
+- `run.rs` runs the pipeline (in the open project, if any) on a worker thread and forwards `Progress` as events; the
+  front-end shows stages and chunk progress, then plays the recording (HTML `<video>` from an asset URL) next to the
+  synced transcript, click-to-seek. `export.rs` writes the last run's VTT and JSON.
+- `projects.rs`: create, open and locate commands return the project as the front-end shows it (recording, last
+  transcript, settings, unfinished run); `<config>/recent-projects.json` lists the last 10 projects. Opening a
+  project adds its recording to the asset scope. A run in a project goes through `Project::transcribe`; continuing
+  an unfinished run uses the settings stored in it.
 - `models.rs` is the first-run setup: `model_setup` lists the models a run with the chosen whisper model needs
   (turbo or large-v3, plus the diarization models), their licenses and `NOTICE`; `download_models` fetches the
   missing ones on a worker thread with `models::download` (SHA-256 checked, three attempts per model, each resuming

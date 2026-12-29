@@ -11,7 +11,7 @@ use crate::chunk::{self, ChunkRules};
 use crate::diarize::sherpa::{SherpaDiarizer, SherpaParams};
 use crate::diarize::{Diarization, DiarizeOptions, Diarizer};
 use crate::{Chunk, Cue, Result, SAMPLE_RATE, Turn, Word, models};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -88,9 +88,40 @@ impl Config {
                      "sentence_min_duration": q.sentence_min_duration},
         })
     }
+
+    /// The configuration [`Config::settings_json`] was written from (default `threads`, no profile); `None` when
+    /// a value is missing or has another type.
+    pub fn from_settings_json(v: &serde_json::Value) -> Option<Config> {
+        let text = |v: &serde_json::Value| match v {
+            serde_json::Value::Null => Some(None),
+            v => v.as_str().map(|s| Some(s.to_string())),
+        };
+        let (c, q) = (v.get("chunks")?, v.get("cues")?);
+        let num = |v: &serde_json::Value, key: &str| v.get(key)?.as_f64();
+        Some(Config {
+            asr_model: v.get("model")?.as_str()?.to_string(),
+            asr: AsrOptions { language: text(v.get("language")?)?, prompt: text(v.get("prompt")?)? },
+            num_speakers: match v.get("num_speakers")? {
+                serde_json::Value::Null => None,
+                n => Some(n.as_u64()? as usize),
+            },
+            chunk_rules: ChunkRules {
+                max_len: num(c, "max_len")?,
+                max_gap: num(c, "max_gap")?,
+                pad: num(c, "pad")?,
+                search: num(c, "search")?,
+            },
+            cue_rules: CueRules {
+                max_pause: num(q, "max_pause")?,
+                max_duration: num(q, "max_duration")?,
+                sentence_min_duration: num(q, "sentence_min_duration")?,
+            },
+            ..Config::default()
+        })
+    }
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Timings {
     pub load_s: f64,
     pub decode_s: f64,
@@ -101,7 +132,7 @@ pub struct Timings {
 }
 
 /// Metadata written next to the VTT (`--json`).
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Metadata {
     pub tool: String,
     pub input: String,
@@ -232,6 +263,14 @@ pub trait RunStore {
     fn prepared(&mut self, diarization: &Diarization, chunks: &[Chunk]) -> Result<()>;
     /// One transcribed chunk; `result.index` is its position in the run's chunks.
     fn chunk_done(&mut self, result: &ChunkResult) -> Result<()>;
+    /// The recording's decoded audio (16 kHz mono) kept from an earlier run; with `None` it is decoded.
+    fn cached_audio(&mut self) -> Option<(Vec<f32>, Decoder)> {
+        None
+    }
+    /// The audio just decoded, to keep for later runs. An error only becomes a [`Progress::Warning`].
+    fn decoded(&mut self, _audio: &[f32], _decoder: Decoder) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// A [`RunStore`] that keeps nothing.
@@ -390,6 +429,25 @@ pub fn run_diarization(input: &Path, cfg: &Config) -> Result<(Diarization, f64)>
     Ok((d, audio.len() as f64 / SAMPLE_RATE as f64))
 }
 
+/// The recording's audio from `store`, else decoded and offered to it.
+fn load_audio(
+    input: &Path,
+    store: &mut dyn RunStore,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<(Vec<f32>, Decoder)> {
+    if let Some(cached) = store.cached_audio() {
+        return Ok(cached);
+    }
+    let (audio, decoder) = audio::load(input)?;
+    if audio.is_empty() {
+        return Err(crate::Error::InvalidInput("input has no audio".into()));
+    }
+    if let Err(e) = store.decoded(&audio, decoder) {
+        progress(Progress::Warning(format!("the decoded audio was not kept: {e}")));
+    }
+    Ok((audio, decoder))
+}
+
 /// Full pipeline with the bundled backends (sherpa-onnx diarization, whisper.cpp ASR) and models from the
 /// user cache. Missing models are reported before any work is done.
 pub fn run(input: &Path, cfg: &Config, progress: &mut dyn FnMut(Progress)) -> Result<Transcript> {
@@ -445,12 +503,9 @@ pub fn run_with(
 
     progress(Progress::Started(Stage::Decode));
     let t = Instant::now();
-    let (audio, decoder) = audio::load(input)?;
+    let (audio, decoder) = load_audio(input, store, progress)?;
     let decode_s = t.elapsed().as_secs_f64();
     progress(Progress::Finished(Stage::Decode, decode_s));
-    if audio.is_empty() {
-        return Err(crate::Error::InvalidInput("input has no audio".into()));
-    }
 
     let mut tr = transcribe_audio_with(&audio, &mut diarizer, &mut asr, cfg, resume, store, progress, cancel)?;
     tr.meta.input = input.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -574,6 +629,75 @@ mod tests {
             transcribe_chunks(&audio, &chunks[..1], &mut asr, &auto, &mut |_| Ok(()), &AtomicBool::new(false)).unwrap();
         assert_eq!(out[0].language.as_deref(), Some("xx"));
         assert_eq!(asr.calls, [Some("en".into()), Some("en".into()), None]);
+    }
+
+    #[test]
+    fn settings_json_reads_back() {
+        let mut cfg = Config {
+            asr_model: "whisper-large-v3".into(),
+            asr: AsrOptions { language: None, prompt: Some("Kubernetes\n backlog".into()) },
+            num_speakers: Some(3),
+            ..Config::default()
+        };
+        cfg.chunk_rules.max_len = 21.7;
+        cfg.cue_rules.max_pause = 0.9999999999999999; // 1.0 without serde_json's float_roundtrip
+        for c in [cfg, Config::default()] {
+            let json = c.settings_json();
+            let stored = serde_json::from_str(&json.to_string()).unwrap();
+            assert_eq!(Config::from_settings_json(&stored).unwrap().settings_json(), json);
+        }
+        assert!(Config::from_settings_json(&serde_json::json!({"model": "x"})).is_none());
+    }
+
+    #[test]
+    fn audio_comes_from_the_store_or_is_offered_to_it() {
+        #[derive(Default)]
+        struct Store {
+            audio: Option<Vec<f32>>,
+            fail: bool,
+        }
+        impl RunStore for Store {
+            fn prepared(&mut self, _: &Diarization, _: &[Chunk]) -> Result<()> {
+                Ok(())
+            }
+            fn chunk_done(&mut self, _: &ChunkResult) -> Result<()> {
+                Ok(())
+            }
+            fn cached_audio(&mut self) -> Option<(Vec<f32>, Decoder)> {
+                self.audio.clone().map(|a| (a, Decoder::Symphonia))
+            }
+            fn decoded(&mut self, audio: &[f32], _: Decoder) -> Result<()> {
+                if self.fail {
+                    return Err(crate::Error::Io(std::io::Error::other("disk full")));
+                }
+                self.audio = Some(audio.to_vec());
+                Ok(())
+            }
+        }
+        // A 16 kHz mono 16-bit WAV of 100 samples.
+        let mut wav = b"RIFF\xec\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00".to_vec();
+        wav.extend_from_slice(&16_000u32.to_le_bytes());
+        wav.extend_from_slice(&32_000u32.to_le_bytes());
+        wav.extend_from_slice(b"\x02\x00\x10\x00data\xc8\x00\x00\x00");
+        wav.extend((0..100i16).flat_map(|i| (i * 100).to_le_bytes()));
+        let path = std::env::temp_dir().join(format!("mo-meetings-load-audio-{}.wav", std::process::id()));
+        std::fs::write(&path, wav).unwrap();
+
+        let mut warnings = Vec::new();
+        let mut progress = |p| {
+            if let Progress::Warning(w) = p {
+                warnings.push(w);
+            }
+        };
+        let (decoded, _) = load_audio(&path, &mut Store { fail: true, ..Store::default() }, &mut progress).unwrap();
+        let mut store = Store::default();
+        assert_eq!(load_audio(&path, &mut store, &mut progress).unwrap().0, decoded);
+        std::fs::remove_file(&path).unwrap();
+        // From the store now: the recording is not read again.
+        assert_eq!(load_audio(&path, &mut store, &mut progress).unwrap().0, decoded);
+        assert_eq!(decoded.len(), 100);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("disk full"), "{warnings:?}");
     }
 
     #[test]

@@ -94,6 +94,10 @@ struct TranscribeArgs {
     /// interrupted run with the same settings
     #[arg(long)]
     project: Option<PathBuf>,
+    /// Keep the decoded audio next to the project (`<project>.audio`, about 230 MB per hour); later runs of the
+    /// project then skip decoding. Safe to delete
+    #[arg(long, requires = "project")]
+    keep_audio: bool,
     /// Output VTT (default: recording with .vtt extension)
     #[arg(short, long)]
     output: Option<PathBuf>,
@@ -181,10 +185,11 @@ fn transcribe(args: TranscribeArgs) -> anyhow::Result<()> {
     };
     let mut project = match &args.project {
         Some(path) => {
-            let (p, created) = Project::open_or_create(path, args.input.as_deref())?;
+            let (mut p, created) = Project::open_or_create(path, args.input.as_deref())?;
             if created {
                 eprintln!("created project {}", p.path().display());
             }
+            p.keep_audio(args.keep_audio);
             Some(p)
         }
         None => None,

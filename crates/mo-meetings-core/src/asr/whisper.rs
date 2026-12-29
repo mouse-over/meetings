@@ -183,7 +183,7 @@ impl Asr for WhisperAsr {
                     bytes: tok.to_bytes().map(<[u8]>::to_vec).unwrap_or_default(),
                     t0: d.t0 as f64 / 100.0,
                     t1: d.t1 as f64 / 100.0,
-                    dtw: (d.t_dtw >= 0 && self.params.dtw.is_some()).then(|| d.t_dtw as f64 / 100.0),
+                    dtw: (d.t_dtw >= 0 && self.params.dtw.is_some()).then_some(d.t_dtw as f64 / 100.0),
                     p: d.p,
                 });
             }

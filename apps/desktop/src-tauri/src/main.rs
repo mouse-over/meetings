@@ -3,6 +3,7 @@
 
 mod export;
 mod models;
+mod projects;
 mod run;
 
 fn main() {
@@ -11,9 +12,15 @@ fn main() {
         .manage(run::Running::default())
         .manage(export::LastRun::default())
         .manage(models::Downloading::default())
+        .manage(projects::Recent::new(&mo_meetings_core::profile::config_dir()))
         .invoke_handler(tauri::generate_handler![
             run::start_run,
             export::export_transcript,
+            projects::create_project,
+            projects::open_project,
+            projects::locate_recording,
+            projects::recent_projects,
+            projects::forget_project,
             models::model_setup,
             models::download_models
         ])

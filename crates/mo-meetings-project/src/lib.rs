@@ -11,15 +11,18 @@
 //! - A run started with a settings profile keeps a snapshot of it (the resolved values and their hash), so the
 //!   project still says what the profile set after the profile files change or go away.
 //!   [`Project::profile_changed`] tells whether a profile differs from the one an earlier run used.
+//! - The decoded audio can be kept next to the project ([`Project::keep_audio`], `<project>.audio`), so later
+//!   runs skip decoding. Deleting that file is safe.
 //! - Schema version in `PRAGMA user_version`, migrations in [`MIGRATIONS`]; `PRAGMA application_id` marks the
 //!   file as a project.
 
 use mo_meetings_core::assembly;
+use mo_meetings_core::audio::Decoder;
 use mo_meetings_core::diarize::Diarization;
 use mo_meetings_core::diarize::merge::MergeReport;
-use mo_meetings_core::pipeline::{self, ChunkResult, Config, Progress, Resume, RunStore, Transcript};
+use mo_meetings_core::pipeline::{self, ChunkResult, Config, Metadata, Progress, Resume, RunStore, Transcript};
 use mo_meetings_core::profile::Resolved;
-use mo_meetings_core::{Chunk, Turn, Word};
+use mo_meetings_core::{Chunk, Cue, Turn, Word};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -225,9 +228,35 @@ pub struct RunInfo {
     pub cues: usize,
 }
 
+/// The result of a finished run as stored: what an export writes.
+#[derive(Clone, Debug)]
+pub struct StoredTranscript {
+    pub run_id: i64,
+    pub cues: Vec<Cue>,
+    pub meta: Metadata,
+}
+
 pub struct Project {
     conn: Connection,
     path: PathBuf,
+    keep_audio: bool,
+}
+
+/// Whether both paths are the same existing file (through `..`, a symlink or a hard link).
+pub fn is_same_file(a: &Path, b: &Path) -> bool {
+    // Unix: metadata only, so a named pipe as the output is not opened (that would block).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        same_file::is_same_file(a, b).unwrap_or(false)
+    }
 }
 
 fn now() -> i64 {
@@ -307,7 +336,7 @@ impl Project {
     fn connect(path: &Path) -> Result<Project> {
         let path = std::path::absolute(path)?;
         let conn = Connection::open(&path).map_err(|e| Error::Sqlite { path: path.clone(), source: e })?;
-        let p = Project { conn, path };
+        let p = Project { conn, path, keep_audio: false };
         p.conn.pragma_update(None, "foreign_keys", true).map_err(|e| p.sql(e))?;
         Ok(p)
     }
@@ -327,19 +356,20 @@ impl Project {
     /// Whether writing to `path` would write the project file (same file through `..`, a symlink or a hard
     /// link). A path that does not exist is not the project.
     pub fn is_project_file(&self, path: &Path) -> bool {
-        // Unix: metadata only, so a named pipe as the output is not opened (that would block).
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            match (std::fs::metadata(path), std::fs::metadata(&self.path)) {
-                (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
-                _ => false,
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            same_file::is_same_file(path, &self.path).unwrap_or(false)
-        }
+        is_same_file(path, &self.path)
+    }
+
+    /// Whether the next runs keep the decoded audio in [`Project::audio_path`] (about 230 MB per hour). A file
+    /// already there is used either way.
+    pub fn keep_audio(&mut self, on: bool) {
+        self.keep_audio = on;
+    }
+
+    /// The cache of the decoded audio: the project's path with `.audio` appended.
+    pub fn audio_path(&self) -> PathBuf {
+        let mut p = self.path.clone().into_os_string();
+        p.push(".audio");
+        p.into()
     }
 
     fn migrate(&mut self) -> Result<()> {
@@ -441,6 +471,52 @@ impl Project {
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
             .map_err(|e| self.sql(e))?;
         Ok(rows)
+    }
+
+    /// The transcript of the full run that finished last (`None` when no run has finished).
+    pub fn transcript(&self) -> Result<Option<StoredTranscript>> {
+        let sql = |e| self.sql(e);
+        let run: Option<(i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, meta_json FROM run WHERE kind = 'full' AND status = 'done' AND meta_json IS NOT NULL
+                 ORDER BY finished_at DESC, id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(sql)?;
+        let Some((run_id, meta)) = run else { return Ok(None) };
+        let meta = serde_json::from_str(&meta).map_err(|e| self.corrupt(run_id, e))?;
+        let mut st = self
+            .conn
+            .prepare("SELECT start, \"end\", speaker, text FROM cue WHERE run_id = ?1 ORDER BY idx")
+            .map_err(sql)?;
+        let cues = st
+            .query_map([run_id], |r| {
+                Ok(Cue { start: r.get(0)?, end: r.get(1)?, speaker: r.get::<_, i64>(2)? as usize, text: r.get(3)? })
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            .map_err(sql)?;
+        Ok(Some(StoredTranscript { run_id, cues, meta }))
+    }
+
+    /// The configuration run `run_id` was started with, including its profile snapshot: transcribing with it
+    /// resumes the run when it did not finish.
+    pub fn run_config(&self, run_id: i64) -> Result<Config> {
+        let (json, profile): (String, Option<String>) = self
+            .conn
+            .query_row("SELECT config_json, profile FROM run WHERE id = ?1", [run_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| self.sql(e))?;
+        let cfg = serde_json::from_str(&json)
+            .ok()
+            .and_then(|v| Config::from_settings_json(&v))
+            .ok_or_else(|| self.corrupt(run_id, "unreadable settings"))?;
+        Ok(Config { profile, profile_snapshot: self.profile_snapshot(run_id)?, ..cfg })
+    }
+
+    fn corrupt(&self, run_id: i64, what: impl std::fmt::Display) -> Error {
+        Error::Io(std::io::Error::other(format!("project file {}: run {run_id}: {what}", self.path.display())))
     }
 
     /// The profile snapshot stored with run `run_id` (`None` when the run used no profile).
@@ -769,7 +845,21 @@ impl RunStore for DbStore<'_> {
     fn chunk_done(&mut self, result: &ChunkResult) -> mo_meetings_core::Result<()> {
         self.write_chunk(result).map_err(|e| self.err(e))
     }
+
+    fn cached_audio(&mut self) -> Option<(Vec<f32>, Decoder)> {
+        let (recording, _) = self.project.stored_recording().ok()?;
+        audio_cache::read(&self.project.audio_path(), &recording)
+    }
+
+    fn decoded(&mut self, audio: &[f32], decoder: Decoder) -> mo_meetings_core::Result<()> {
+        if !self.project.keep_audio {
+            return Ok(());
+        }
+        let (recording, _) = self.project.stored_recording().map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(audio_cache::write(&self.project.audio_path(), &recording, audio, decoder)?)
+    }
 }
 
+mod audio_cache;
 #[cfg(test)]
 mod tests;
